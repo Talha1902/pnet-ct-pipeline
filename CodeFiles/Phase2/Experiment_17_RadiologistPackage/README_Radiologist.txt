@@ -40,6 +40,12 @@ HOW TO DO IT (3D Slicer 5.x, free from slicer.org)
 You can stop at any time. Patients already saved show "(saved)" in the list, and
 open again with your correction.
 
+To see what you changed, click "Show my changes" (before or after saving):
+    green  = what you added       purple = what you removed
+compared with the computer's drawing. The view jumps to the slice with the most
+changes, and the window shows the added and removed volume in mL. Click
+"Hide my changes" to continue editing.
+
 
 WHAT TO SEGMENT
 ---------------

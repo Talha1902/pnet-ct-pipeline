@@ -5,11 +5,13 @@ In 3D Slicer open View > Python Console and paste once per session:
     exec(open(r"<package folder>/Slicer_Review.py").read())
 
 A small "pNET review" window opens: choose a patient, click "Open", correct the
-Pancreas and Tumor segments, click "Save" (or "Save and open next").
+Pancreas and Tumor segments, click "Save" (or "Save and open next"). "Show my changes"
+colours what was added (green) and removed (purple) compared with the program's drawing.
 
 The same can be typed in the console:
 
     load_case("PAN_01")
+    show_changes("PAN_01")           # added / removed compared with start_mask
     save_case("PAN_01")              # writes Returned/PAN_01_final.nii.gz
 
 The editable segmentation is "<patient>_FINAL" with the segments "Pancreas" and
@@ -21,6 +23,7 @@ import os
 import numpy as np
 import qt
 import slicer
+import vtk
 
 
 SEGMENTS = (("Pancreas", 1, (0.90, 0.75, 0.35)), ("Tumor", 2, (0.85, 0.20, 0.20)))
@@ -32,6 +35,8 @@ REFERENCES = (
 )
 
 REFERENCE_COLORS = {"DiNTS": (0.30, 0.50, 0.90), "nnU-Net": (0.30, 0.75, 0.40), "TotalSegmentator": (0.60, 0.60, 0.60)}
+
+ADDED_COLOR, REMOVED_COLOR = (0.15, 0.85, 0.30), (0.65, 0.30, 0.90)
 
 
 def find_package():
@@ -145,7 +150,8 @@ def load_case(patient):
     print(f"{patient} loaded. Correct the Pancreas and Tumor segments, then save.")
 
 
-def save_case(patient):
+def current_label(patient):
+    """The FINAL segmentation as it is now on screen (1 = pancreas, 2 = tumor)."""
 
     ct = slicer.util.getNode(f"{patient}_CT")
 
@@ -161,6 +167,89 @@ def save_case(patient):
         if segment_id:
 
             label[slicer.util.arrayFromSegmentBinaryLabelmap(final, segment_id, ct) > 0] = value
+
+    return label
+
+
+def hide_changes(patient):
+
+    node = slicer.mrmlScene.GetFirstNodeByName(f"{patient}_CHANGES")
+
+    if node is not None:
+
+        slicer.mrmlScene.RemoveNode(node)
+
+
+def show_changes(patient):
+    """Colours what was added (green) and removed (purple) compared with the program's drawing.
+
+    Uses the segmentation as it is now, so it works before and after saving.
+    Returns a one-line summary in mL and jumps to the slice with the most changes.
+    """
+
+    hide_changes(patient)
+
+    ct = slicer.util.getNode(f"{patient}_CT")
+
+    start = read_label(os.path.join(CASES, patient, "start_mask.nii.gz"))
+
+    final = current_label(patient)
+
+    voxel_ml = float(np.prod(ct.GetSpacing())) / 1000
+
+    changes = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", f"{patient}_CHANGES")
+
+    changes.CreateDefaultDisplayNodes()
+
+    changes.SetReferenceImageGeometryParameterFromVolumeNode(ct)
+
+    changes.GetDisplayNode().SetOpacity2DFill(0.8)
+
+    changed = np.zeros(final.shape, dtype=bool)
+
+    summary = []
+
+    for name, value, _ in SEGMENTS:
+
+        added = (final == value) & (start != value)
+
+        removed = (start == value) & (final != value)
+
+        add_segment(changes, f"{name} added", ADDED_COLOR, added, ct)
+
+        add_segment(changes, f"{name} removed", REMOVED_COLOR, removed, ct)
+
+        changed |= added | removed
+
+        summary.append(f"{name}: +{added.sum() * voxel_ml:.1f} mL added, -{removed.sum() * voxel_ml:.1f} mL removed")
+
+    if not changed.any():
+
+        return "No changes: the drawing is the same as the program's."
+
+    # array axes are (k, j, i); jump to the middle of the changes on the busiest slice
+    k = int(changed.sum(axis=(1, 2)).argmax())
+
+    j, i = np.argwhere(changed[k]).mean(axis=0)
+
+    matrix = vtk.vtkMatrix4x4()
+
+    ct.GetIJKToRASMatrix(matrix)
+
+    ras = matrix.MultiplyPoint([float(i), float(j), float(k), 1.0])
+
+    slicer.modules.markups.logic().JumpSlicesToLocation(ras[0], ras[1], ras[2], True)
+
+    return "; ".join(summary)
+
+
+def save_case(patient):
+
+    ct = slicer.util.getNode(f"{patient}_CT")
+
+    final = slicer.util.getNode(f"{patient}_FINAL")
+
+    label = current_label(patient)
 
     output = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", f"{patient}_saved")
 
@@ -223,6 +312,14 @@ class ReviewPanel:
 
         layout.addLayout(buttons)
 
+        self.changes_button = qt.QPushButton("Show my changes")
+
+        self.changes_button.setToolTip("Green = added, purple = removed, compared with the program's drawing")
+
+        self.changes_button.connect("clicked()", self.toggle_changes)
+
+        layout.addWidget(self.changes_button)
+
         self.status = qt.QLabel("Choose a patient and click Open.")
 
         self.status.setWordWrap(True)
@@ -255,7 +352,39 @@ class ReviewPanel:
 
         load_case(self.current)
 
-        self.status.setText(f"{self.current} is open. Correct the Pancreas and Tumor segments, then click Save.")
+        self.changes_button.setText("Show my changes")
+
+        if os.path.exists(saved_path(self.current)):
+
+            self.status.setText(f"{self.current} is open with your saved correction. Click 'Show my changes' to see what you changed.")
+
+        else:
+
+            self.status.setText(f"{self.current} is open. Correct the Pancreas and Tumor segments, then click Save.")
+
+    def toggle_changes(self):
+
+        if self.current is None:
+
+            self.status.setText("Open a patient first.")
+
+            return
+
+        if slicer.mrmlScene.GetFirstNodeByName(f"{self.current}_CHANGES") is not None:
+
+            hide_changes(self.current)
+
+            self.changes_button.setText("Show my changes")
+
+            self.status.setText(f"{self.current}: changes hidden.")
+
+            return
+
+        summary = show_changes(self.current)
+
+        self.changes_button.setText("Hide my changes")
+
+        self.status.setText(f"{self.current}, green = added, purple = removed. {summary}")
 
     def save(self):
 
